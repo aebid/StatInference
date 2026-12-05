@@ -1048,7 +1048,8 @@ class DatacardMaker:
         hist,
         relevant_bins,
     ):
-        """Record, and warn once, that a variation is replaced by the nominal shape.
+        """Record, and warn once, that a variation is replaced by the nominal shape. A
+        process whose nominal is empty in the bin is recorded without a warning.
 
         Called before the replacement, so `hist` still holds the variation as it was
         checked (balanced in place where resolveNegativeBins accepted it)."""
@@ -1081,8 +1082,13 @@ class DatacardMaker:
             "variation_bins": [hist.GetBinContent(n) for n in range(1, n_bins + 1)],
             "variation_errors": [hist.GetBinError(n) for n in range(1, n_bins + 1)],
             "treatment": None,
+            # a process with no events in this bin (all nominal bins zero): its variation
+            # is empty as well, and the replacement changes nothing
+            "empty_nominal": all(v == 0 for v in nominal_bins),
         }
         self.nominal_fallbacks[key] = record
+        if record["empty_nominal"]:
+            return
         print(
             f"WARNING: {unc_name} {direction} of {process.name} in {era} {channel} "
             f"{category} ({param_str}) is replaced by the nominal shape: "
@@ -1108,9 +1114,11 @@ class DatacardMaker:
         path = os.path.join(output, self.NOMINAL_FALLBACKS_FILE)
         with open(path, "w") as f:
             json.dump(records, f, indent=1)
+        n_empty = sum(1 for r in records if r["empty_nominal"])
         print(
-            f"{len(records)} shape variation(s) replaced by the nominal shape, "
-            f"listed in {path}"
+            f"{len(records)} shape variation(s) replaced by the nominal shape "
+            f"({len(records) - n_empty} with a non-empty nominal, {n_empty} of processes "
+            f"with no events in the bin), listed in {path}"
         )
 
     def anySignalHasShape(self, model_params, era, channel, category):

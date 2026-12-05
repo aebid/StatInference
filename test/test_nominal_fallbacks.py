@@ -50,6 +50,8 @@ processes:
   - process: TT
     allow_negative_bins_within_error: true
     max_n_sigma_for_negative_bins: 2
+  - process: VV
+    allow_zero_integral: true
 uncertainties:
   - name: u_ok
     type: shape
@@ -93,6 +95,10 @@ shapes = {
     # bin 1 (no signal) negative by 5 sigma: beyond TT's 2 sigma
     "TT_u_nsigma_Up": ([44, 32, 21, 11], None),
     "TT_u_nsigma_Down": ([-5, 28, 19, 9], [1, 1, 1, 1]),
+    # no events in the bin: recorded, without a warning
+    "VV": ([0, 0, 0, 0], None),
+    "VV_u_zero_Up": ([0, 0, 0, 0], None),
+    "VV_u_zero_Down": ([0, 0, 0, 0], None),
 }
 shapes_2023 = {
     # only in the era the nuisance is scoped to; the 2022 part enters at its nominal
@@ -132,6 +138,9 @@ for scale in UncertaintyScale:
     for _ in range(2):
         h = maker.getShape(tt, "Run3_Early", ch, cat, signal.params, "u_2023", scale.name)
     contents[f"u_2023_meta_{scale.name}"] = [h.GetBinContent(n) for n in range(1, 5)]
+vv = maker.processes["VV"]
+for scale in UncertaintyScale:
+    maker.getShape(vv, era, ch, cat, signal.params, "u_zero", scale.name)
 maker.writeNominalFallbacks(out)
 for f in maker.input_files.values():
     f.Close()
@@ -160,8 +169,11 @@ class TestNominalFallbacks(unittest.TestCase):
         with open(os.path.join(out, "nominal_fallbacks.json")) as f:
             cls.records = json.load(f)
         cls.by_key = {
-            (r["era"], r["uncertainty"], r["direction"]): r for r in cls.records
+            (r["era"], r["uncertainty"], r["direction"]): r
+            for r in cls.records
+            if r["process"] == "TT"
         }
+        cls.empty = [r for r in cls.records if r["process"] == "VV"]
 
     @classmethod
     def tearDownClass(cls):
@@ -180,7 +192,16 @@ class TestNominalFallbacks(unittest.TestCase):
                 ]
             ),
         )
-        self.assertEqual(len(self.records), len(self.by_key))
+        self.assertEqual(len(self.records), len(self.by_key) + len(self.empty))
+        self.assertFalse(any(r["empty_nominal"] for r in self.by_key.values()))
+
+    def test_a_process_without_events_is_listed_as_empty(self):
+        self.assertEqual(
+            sorted((r["uncertainty"], r["direction"]) for r in self.empty),
+            [("u_zero", "Down"), ("u_zero", "Up")],
+        )
+        self.assertTrue(all(r["empty_nominal"] for r in self.empty))
+        self.assertTrue(all(r["reasons"] == ["zero_integral"] for r in self.empty))
 
     def test_the_reasons(self):
         reasons = {k[1]: r["reasons"] for k, r in self.by_key.items()}
@@ -219,8 +240,14 @@ class TestNominalFallbacks(unittest.TestCase):
         self.assertEqual(self.contents["u_ok_Up"], [44, 32, 21, 11])
 
     def test_a_warning_is_printed(self):
+        # one per case with a non-empty nominal; none for the process without events
         self.assertEqual(self.stdout.count("is replaced by the nominal shape"), 5)
-        self.assertIn("5 shape variation(s) replaced by the nominal shape", self.stdout)
+        self.assertNotIn("of VV", self.stdout)
+        self.assertIn(
+            "7 shape variation(s) replaced by the nominal shape (5 with a non-empty "
+            "nominal, 2 of processes with no events in the bin)",
+            self.stdout,
+        )
 
 
 if __name__ == "__main__":

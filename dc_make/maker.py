@@ -1,4 +1,5 @@
 import itertools
+import json
 import math
 import os
 
@@ -31,6 +32,7 @@ ROOT = importROOT()
 
 class DatacardMaker:
     customizeble_parameters = ["eras", "channels", "categories"]
+    NOMINAL_FALLBACKS_FILE = "nominal_fallbacks.json"
 
     def __init__(
         self,
@@ -177,6 +179,10 @@ class DatacardMaker:
         self._merged_away = {}
         self.shapes = {}
         self.signal_hists_by_key = {}
+        # Shape variations replaced by the nominal in resolveOrRaiseNegativeBins, one entry
+        # per (process, era, channel, category, parameter point, uncertainty, direction);
+        # written to NOMINAL_FALLBACKS_FILE next to the datacards.
+        self.nominal_fallbacks = {}
 
     def getBin(self, era, channel, category, return_name=True, return_index=True):
         name = f"{era}_{self.analysis}_{channel}_{category}"
@@ -566,7 +572,17 @@ class DatacardMaker:
         if shape_result is None:
             return False
         nominal_shape, shapes = shape_result
-        if self._canIgnoreLnNShape(nominal_shape, shapes):
+        can_ignore = self._canIgnoreLnNShape(nominal_shape, shapes)
+        self._noteFallbackTreatment(
+            process.name,
+            era,
+            channel,
+            category,
+            self.model.paramStr(model_params) if model_params else "*",
+            unc_name,
+            "ignored" if can_ignore else UncertaintyType.shape.name,
+        )
+        if can_ignore:
             print(
                 f"Ignoring uncertainty {unc_name} for {proc} in {era} {channel} {category}"
             )
@@ -958,6 +974,20 @@ class DatacardMaker:
             # real central-value problem, so fall back to the nominal shape:
             # i.e. treat the systematic as having no effect in this bin.
             nominal = self.getShape(process, era, channel, category, model_params)
+            self._recordNominalFallback(
+                process,
+                era,
+                channel,
+                category,
+                param_str,
+                unc_name,
+                unc_scale,
+                solution,
+                final_integral,
+                nominal,
+                hist,
+                relevant_bins,
+            )
             for n in range(1, hist.GetNbinsX() + 1):
                 hist.SetBinContent(n, nominal.GetBinContent(n))
                 hist.SetBinError(n, nominal.GetBinError(n))
@@ -981,6 +1011,107 @@ class DatacardMaker:
                 f"Negative bins found in histogram for {channel}/{category}/{process.hist_name}"
                 + (f" (syst {unc_name}{unc_scale})" if unc_name and unc_scale else "")
             )
+
+    @staticmethod
+    def fallbackReasons(solution, final_integral, process):
+        """Why resolveOrRaiseNegativeBins did not accept a variation, from the solution of
+        resolveNegativeBins and the integral after its balancing (several can hold)."""
+        if solution.has_zero_integral:
+            return ["zero_integral"]
+        if solution.has_negative_integral:
+            return ["negative_integral"]
+        reasons = []
+        if solution.relevant_negative_bins:
+            reasons.append("negative_bin_in_signal_bins")
+        if solution.negative_bins - solution.negative_bins_within_error:
+            reasons.append("negative_bin_beyond_n_sigma")
+        if solution.negative_bins and not process.allow_negative_bins_within_error:
+            reasons.append("negative_bin_not_allowed")
+        if not solution.accepted and not reasons:
+            reasons.append("negative_bins_exceed_donors")
+        if solution.accepted and final_integral <= 0:
+            reasons.append("zero_integral_after_balancing")
+        return reasons
+
+    def _recordNominalFallback(
+        self,
+        process,
+        era,
+        channel,
+        category,
+        param_str,
+        unc_name,
+        unc_scale,
+        solution,
+        final_integral,
+        nominal,
+        hist,
+        relevant_bins,
+    ):
+        """Record, and warn once, that a variation is replaced by the nominal shape.
+
+        Called before the replacement, so `hist` still holds the variation as it was
+        checked (balanced in place where resolveNegativeBins accepted it)."""
+        direction = getattr(unc_scale, "name", str(unc_scale))
+        key = (process.name, era, channel, category, param_str, unc_name, direction)
+        if key in self.nominal_fallbacks:
+            return
+        n_bins = hist.GetNbinsX()
+        reasons = self.fallbackReasons(solution, final_integral, process)
+        nominal_bins = [nominal.GetBinContent(n) for n in range(1, n_bins + 1)]
+        record = {
+            "process": process.name,
+            "era": era,
+            "channel": channel,
+            "category": category,
+            "bin": self.getBin(era, channel, category, return_index=False),
+            "param": param_str,
+            "uncertainty": unc_name,
+            "direction": direction,
+            "reasons": reasons,
+            "nominal_integral": sum(nominal_bins),
+            "variation_integral": float(solution.integral),
+            "variation_integral_after_balancing": float(final_integral),
+            "negative_bins": sorted(int(b) for b in solution.negative_bins),
+            "negative_bins_in_signal_bins": sorted(
+                int(b) for b in solution.relevant_negative_bins
+            ),
+            "signal_bins": sorted(int(b) for b in relevant_bins),
+            "nominal_bins": nominal_bins,
+            "variation_bins": [hist.GetBinContent(n) for n in range(1, n_bins + 1)],
+            "variation_errors": [hist.GetBinError(n) for n in range(1, n_bins + 1)],
+            "treatment": None,
+        }
+        self.nominal_fallbacks[key] = record
+        print(
+            f"WARNING: {unc_name} {direction} of {process.name} in {era} {channel} "
+            f"{category} ({param_str}) is replaced by the nominal shape: "
+            f"{', '.join(reasons)} (variation integral {solution.integral:.6g}, "
+            f"nominal {record['nominal_integral']:.6g})"
+        )
+
+    def _noteFallbackTreatment(
+        self, proc, era, channel, category, param_str, unc_name, treatment
+    ):
+        """How the uncertainty entered the card where a direction of it fell back to the
+        nominal: its type there (shape or lnN), or "ignored"."""
+        for direction in (UncertaintyScale.Up.name, UncertaintyScale.Down.name):
+            key = (proc, era, channel, category, param_str, unc_name, direction)
+            record = self.nominal_fallbacks.get(key)
+            if record is not None:
+                record["treatment"] = treatment
+
+    def writeNominalFallbacks(self, output):
+        """Every recorded replacement by the nominal, as one sorted JSON list."""
+        os.makedirs(output, exist_ok=True)
+        records = [self.nominal_fallbacks[k] for k in sorted(self.nominal_fallbacks)]
+        path = os.path.join(output, self.NOMINAL_FALLBACKS_FILE)
+        with open(path, "w") as f:
+            json.dump(records, f, indent=1)
+        print(
+            f"{len(records)} shape variation(s) replaced by the nominal shape, "
+            f"listed in {path}"
+        )
 
     def anySignalHasShape(self, model_params, era, channel, category):
         """Whether *any* signal at this parameter point has a shape in this bin.
@@ -1312,6 +1443,16 @@ class DatacardMaker:
                 if isMVLnUnc
                 else unc_to_apply.canIgnore(self.ignorelnNThr)
             )
+            if unc.needShapes:
+                self._noteFallbackTreatment(
+                    proc,
+                    era,
+                    channel,
+                    category,
+                    self.model.paramStr(model_params) if model_params else "*",
+                    unc_name,
+                    "ignored" if can_ignore else unc_to_apply.type.name,
+                )
             if can_ignore:
                 print(
                     f"Ignoring uncertainty {unc_name} for {proc} in {era} {channel} {category}"
@@ -1413,10 +1554,21 @@ class DatacardMaker:
                     unc_to_apply = unc.resolveType(
                         nominal_shape, shapes, self.autolnNThr, self.asymlnNThr
                     )
-                    if (
+                    can_ignore = (
                         isMVLnUnc
                         and unc_to_apply.canIgnore(unc_value, self.ignorelnNThr)
-                    ) or (not isMVLnUnc and unc_to_apply.canIgnore(self.ignorelnNThr)):
+                    ) or (not isMVLnUnc and unc_to_apply.canIgnore(self.ignorelnNThr))
+                    if unc.needShapes:
+                        self._noteFallbackTreatment(
+                            base_name,
+                            era,
+                            channel,
+                            category,
+                            self.model.paramStr(params) if params else "*",
+                            unc_name,
+                            "ignored" if can_ignore else unc_to_apply.type.name,
+                        )
+                    if can_ignore:
                         continue
 
                     systMap = (
@@ -1555,6 +1707,7 @@ class DatacardMaker:
             if verbose > 0:
                 self.cb.PrintAll()
             self.writeDatacards(output)
+            self.writeNominalFallbacks(output)
         finally:
             for file in self.input_files.values():
                 file.Close()

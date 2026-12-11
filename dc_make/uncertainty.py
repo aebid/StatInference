@@ -317,13 +317,20 @@ class MultiValueLnNUncertainty(Uncertainty):
             # simulated process and listing them would be a list to keep in sync. The
             # cost is that an entry which *meant* to name a process and forgot silently
             # applies to all of them, so an entry that is about one process must say so.
-            if processes and process not in processes:
+            # Patterns as everywhere else (Uncertainty.hasMatch): an exact name, or a
+            # regex when it starts with ^ -- the only way to name a per-mass signal
+            # (GluGluToRadion_bbWW_2L_300) without listing every mass.
+            if not Uncertainty.hasMatch(process, list(processes)):
                 continue
-            if era is not None and eras and era not in eras:
+            if era is not None and not Uncertainty.hasMatch(era, list(eras)):
                 continue
-            if channel is not None and channels and channel not in channels:
+            if channel is not None and not Uncertainty.hasMatch(
+                channel, list(channels)
+            ):
                 continue
-            if category is not None and categories and category not in categories:
+            if category is not None and not Uncertainty.hasMatch(
+                category, list(categories)
+            ):
                 continue
             return self.values[key]
         return None
